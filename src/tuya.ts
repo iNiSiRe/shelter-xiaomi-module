@@ -58,7 +58,7 @@ export function parseTuyaFrame(payload: Buffer): TuyaFrame | null
                 datapoints.push({dp, type, value: data[0] === 1});
                 break;
             case TuyaType.Value:
-                datapoints.push({dp, type, value: length === 4 ? data.readInt32BE(0) : data.readUIntBE(0, Math.min(length, 6))});
+                datapoints.push({dp, type, value: length === 4 ? data.readInt32BE(0) : length > 0 ? data.readUIntBE(0, Math.min(length, 6)) : 0});
                 break;
             case TuyaType.Enum:
             case TuyaType.Bitmap:

@@ -35,6 +35,7 @@ const DP = {
 } as const;
 
 export const PRESETS = ['away', 'schedule', 'manual', 'comfort', 'eco', 'boost', 'complex'] as const;
+const BOOST = PRESETS.indexOf('boost');
 export type Preset = typeof PRESETS[number];
 
 const WEEK_FORMATS = ['5+2', '6+1', '7'];
@@ -47,7 +48,7 @@ const ATTEMPTS = 3;
 // temperature, how far it is open) until something is sent to it: a write, even of a value it
 // already has, makes it send them all at once. So it is nudged now and then by writing its boost
 // time back unchanged. A hand on its buttons is reported at once.
-const NUDGE_EVERY = 10 * 60_000;
+const NUDGE_EVERY = 15 * 60_000;
 const DEFAULT_BOOST_TIME = 300;
 
 // Open-window detection as the valve came: a drop of 5° within 10 minutes.
@@ -85,6 +86,10 @@ export class RadiatorValve extends ChildDevice
 
     private saveTimer: NodeJS.Timeout | null = null;
 
+    // The boost time as set, for the nudge to write back. Only a value reported outside boost
+    // counts: during boost dp 105 may well count down, and writing that back would set it.
+    private boostSetting: number | null = null;
+
     constructor(
         public readonly did: string,
         public readonly model: string,
@@ -109,6 +114,9 @@ export class RadiatorValve extends ChildDevice
 
         return {
             available: this.lastSeen !== null && Date.now() - this.lastSeen < OFFLINE_AFTER,
+            // Whether a command can go out now: after a restart not until the gateway's first
+            // heartbeat, up to a minute, even while the restored state looks fresh.
+            reachable: this.sender !== null && this.nwk !== null,
             localTemperature: tenths(DP.localTemperature),
             // What the valve holds, and what it was last told to hold: the пульт shows the latter
             // so that a second tap on + builds on the first before the valve has answered.
@@ -147,7 +155,7 @@ export class RadiatorValve extends ChildDevice
     public hint(nwk: string): void
     {
         if (this.nwk === null) {
-            this.nwk = nwk.toLowerCase();
+            this.nwk = nwk;
         }
     }
 
@@ -176,7 +184,7 @@ export class RadiatorValve extends ChildDevice
         }
 
         if (frame.command === TuyaCommand.TimeSync) {
-            this.send(this.encoder.timeSync(), 'time');
+            this.send(this.encoder.timeSync());
         }
 
         for (const datapoint of frame.datapoints) {
@@ -214,9 +222,15 @@ export class RadiatorValve extends ChildDevice
             this.state.set(datapoint.dp, value);
         }
 
-        // The valve echoes what it was told; another value means someone turned it by hand.
+        if (datapoint.dp === DP.boostTime && this.state.get(DP.preset) !== BOOST && typeof value === 'number' && value > 0) {
+            this.boostSetting = value;
+        }
+
+        // A write is done when the valve echoes its value. Any other value is an older report
+        // that the valve held back (two quick taps on +: the first echo must not cancel the
+        // second), or a hand on its buttons, which the retries then overrule within a minute.
         const pending = this.pending.get(datapoint.dp);
-        if (pending) {
+        if (pending && sameValue(pending.datapoint.value, value)) {
             clearTimeout(pending.timer);
             this.pending.delete(datapoint.dp);
         }
@@ -255,13 +269,14 @@ export class RadiatorValve extends ChildDevice
 
         this.lastSeen = saved.lastSeen ?? null;
         this.updatedAt = saved.updatedAt ?? 0;
+        this.boostSetting = typeof saved.boostSetting === 'number' ? saved.boostSetting : null;
     }
 
-    // At most one write in 30 s: a nudge's answer is a burst of dozens of frames.
+    // Once a burst is over: a nudge's answer is a dozen frames or more, a fraction of a second apart.
     private scheduleSave(): void
     {
         if (this.saveTimer !== null) {
-            return;
+            clearTimeout(this.saveTimer);
         }
 
         this.saveTimer = setTimeout(() => {
@@ -278,7 +293,7 @@ export class RadiatorValve extends ChildDevice
             } catch (error) {
             }
 
-            all[this.ieee] = {datapoints, schedules: this.rawSchedules, lastSeen: this.lastSeen, updatedAt: this.updatedAt};
+            all[this.ieee] = {datapoints, schedules: this.rawSchedules, boostSetting: this.boostSetting, lastSeen: this.lastSeen, updatedAt: this.updatedAt};
 
             try {
                 fs.writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(all, null, 1));
@@ -286,13 +301,24 @@ export class RadiatorValve extends ChildDevice
             } catch (error) {
                 console.error(`Radiator valve ${this.did}: cannot save its state`, error);
             }
-        }, 30_000);
+        }, 5_000);
     }
 
-    private send(payload: Buffer, what: string): boolean
+    // Why nothing can go out now, or null when it can.
+    private unreachable(): string | null
+    {
+        if (this.nwk === null) {
+            return 'The valve has not been heard from yet';
+        }
+        if (this.sender === null) {
+            return 'The gateway has not been heard from yet, wait a minute';
+        }
+        return null;
+    }
+
+    private send(payload: Buffer): boolean
     {
         if (this.sender === null || this.nwk === null) {
-            console.log(`Radiator valve ${this.did}: cannot send ${what}, the valve has not been heard from yet`);
             return false;
         }
 
@@ -300,31 +326,47 @@ export class RadiatorValve extends ChildDevice
     }
 
     // Writes the boost time back unchanged: the valve answers with everything it has held back.
-    // A pending write does the same, so no nudge is needed while one is out.
-    public refresh(): boolean
+    // A pending write does the same, and boost itself is left alone.
+    public refresh(): CallResult
     {
-        if (this.pending.size > 0) {
-            return true;
+        const reason = this.unreachable();
+        if (reason !== null) {
+            return {code: -1, data: {error: reason}};
         }
 
-        const boostTime = this.state.get(DP.boostTime) ?? DEFAULT_BOOST_TIME;
+        if (this.pending.size > 0 || this.state.get(DP.preset) === BOOST) {
+            return {code: 0, data: {}};
+        }
 
-        return this.send(this.encoder.setData({dp: DP.boostTime, type: TuyaType.Value, value: boostTime}), 'nudge');
+        const boostTime = this.boostSetting ?? DEFAULT_BOOST_TIME;
+
+        return this.send(this.encoder.setData({dp: DP.boostTime, type: TuyaType.Value, value: boostTime}))
+            ? {code: 0, data: {}}
+            : {code: -1, data: {error: 'The gateway is not connected'}};
     }
 
     private write(datapoint: TuyaDatapoint): CallResult
     {
+        const reason = this.unreachable();
+        if (reason !== null) {
+            return {code: -1, data: {error: reason}};
+        }
+
         const old = this.pending.get(datapoint.dp);
         if (old) {
             clearTimeout(old.timer);
+            this.pending.delete(datapoint.dp);
         }
 
-        if (this.sender === null || this.nwk === null) {
-            return {code: -1, data: {error: 'The valve has not been heard from yet'}};
+        if (!this.send(this.encoder.setData(datapoint))) {
+            this.commit();
+            return {code: -1, data: {error: 'The gateway is not connected'}};
         }
 
         const attempt = (attempts: number) => {
-            this.send(this.encoder.setData(datapoint), `dp ${datapoint.dp}`);
+            if (attempts > 1) {
+                this.send(this.encoder.setData(datapoint));
+            }
 
             const timer = setTimeout(() => {
                 if (attempts < ATTEMPTS) {
@@ -400,9 +442,7 @@ export class RadiatorValve extends ChildDevice
             }
 
             case 'refresh': {
-                return this.refresh()
-                    ? {code: 0, data: {}}
-                    : {code: -1, data: {error: 'The valve has not been heard from yet'}};
+                return this.refresh();
             }
         }
 
@@ -416,6 +456,11 @@ export class RadiatorValve extends ChildDevice
     handleZigbeeHeartbeat(update: ZigbeeParam[], quality: ZigbeeQuality): void
     {
     }
+}
+
+function sameValue(a: TuyaDatapoint['value'], b: TuyaDatapoint['value']): boolean
+{
+    return Buffer.isBuffer(a) && Buffer.isBuffer(b) ? a.equals(b) : a === b;
 }
 
 // Six switch points; the top bits of the hour carry flags, 0x80 marking the period in force now.

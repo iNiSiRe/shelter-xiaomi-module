@@ -38,16 +38,28 @@ export class XiaomiGateway extends ShelterDevice
 
         this.miio = new MiioDevice(host, token);
 
-        for (const config of tuyaDevices) {
-            const ieee = normalizeEui(String(config.ieee));
-            const valve = new RadiatorValve(`lumi.${ieee}`, config.model ?? 'moes.hy368', ieee);
-            // YAML reads an unquoted 0xfda8 as a number.
-            if (typeof config.nwk === 'number') {
-                valve.hint(`0x${(config.nwk as number).toString(16).padStart(4, '0')}`);
-            } else if (config.nwk) {
-                valve.hint(String(config.nwk));
+        for (const config of Array.isArray(tuyaDevices) ? tuyaDevices : []) {
+            // YAML reads an unquoted 0x… as a number, which an EUI-64 does not survive: quote it.
+            const ieee = typeof config?.ieee === 'string' ? normalizeEui(config.ieee) : null;
+            if (ieee === null || !/^[0-9a-f]{16}$/.test(ieee)) {
+                console.error('Xiaomi gateway: skipping a tuya device, its ieee must be 16 hex digits in quotes', JSON.stringify(config));
+                continue;
             }
+
+            const valve = new RadiatorValve(`lumi.${ieee}`, config.model ?? 'moes.hy368', ieee);
+
+            const nwk = normalizeNwk(config.nwk);
+            if (nwk !== null) {
+                valve.hint(nwk);
+            } else if (config.nwk !== undefined) {
+                console.error('Xiaomi gateway: ignoring a bad nwk', JSON.stringify(config));
+            }
+
             this.valves.push(valve);
+        }
+
+        if (!Array.isArray(tuyaDevices)) {
+            console.error('Xiaomi gateway: `tuya` must be a list');
         }
 
         this.observer = new ZigbeeObserver(host);
@@ -105,8 +117,13 @@ export class XiaomiGateway extends ShelterDevice
         }
 
         this.handleGatewayEui(eui);
+        const nwk = normalizeNwk(message.sourceAddress);
+        if (nwk === null) {
+            return;
+        }
+
         valve.handleTuyaMessage(
-            message.sourceAddress.toLowerCase(),
+            nwk,
             Buffer.from(message.APSPlayload.replace(/^0x/i, ''), 'hex'),
             typeof message.rssi === 'number' ? message.rssi : null,
         );
@@ -231,4 +248,18 @@ export class XiaomiGateway extends ShelterDevice
 function normalizeEui(eui: string): string
 {
     return eui.replace(/^0x/i, '').toLowerCase().padStart(16, '0');
+}
+
+// The Silabs CLI wants the short address as 0x-prefixed hex; YAML may hand over a number.
+function normalizeNwk(nwk: unknown): string | null
+{
+    if (typeof nwk === 'number' && Number.isInteger(nwk) && nwk >= 0 && nwk <= 0xffff) {
+        return `0x${nwk.toString(16).padStart(4, '0')}`;
+    }
+
+    if (typeof nwk === 'string' && /^(0x)?[0-9a-f]{1,4}$/i.test(nwk.trim())) {
+        return `0x${nwk.trim().replace(/^0x/i, '').toLowerCase().padStart(4, '0')}`;
+    }
+
+    return null;
 }

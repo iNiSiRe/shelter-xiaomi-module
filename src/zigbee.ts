@@ -55,10 +55,18 @@ export class ZigbeeObserver extends EventEmitter
             this.emit('gateway', gateway[1]);
 
             if (gateway[2] === 'MessageReceived') {
+                let raw: RawZigbeeMessage;
                 try {
-                    this.emit('raw', JSON.parse(message.toString()) as RawZigbeeMessage, gateway[1]);
+                    raw = JSON.parse(message.toString());
                 } catch (error) {
                     console.error('Zigbee: bad raw message', message.toString().slice(0, 200));
+                    return;
+                }
+
+                try {
+                    this.emit('raw', raw, gateway[1]);
+                } catch (error) {
+                    console.error('Zigbee: a raw message failed', message.toString().slice(0, 200), error);
                 }
             }
 
