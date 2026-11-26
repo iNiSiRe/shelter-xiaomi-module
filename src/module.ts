@@ -2,7 +2,7 @@ import {Bus} from "netbus";
 import {Humidifier} from "./humidifier";
 import fs from "fs";
 import * as Yaml from 'js-yaml';
-import {XiaomiGateway} from "./gateway";
+import {TuyaDeviceConfig, XiaomiGateway} from "./gateway";
 import {MiioDevice} from "./device";
 import {ShelterModule} from "shelter-core/module";
 
@@ -58,7 +58,9 @@ export class XiaomiModule extends ShelterModule {
             case 'lumi.gateway.mgl03': {
                 const did = config.parameters.get('did');
 
-                device = new XiaomiGateway(host, token, config.id, config.model, did);
+                const tuya = config.parameters.get('tuya') as Array<TuyaDeviceConfig> | undefined;
+
+                device = new XiaomiGateway(host, token, config.id, config.model, did, tuya ?? []);
                 await device.setup();
 
                 for (const childDevice of device.getChildDevices()) {

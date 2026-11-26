@@ -1,5 +1,10 @@
 import {ChildDevice, ChildDeviceFactory} from "./childDevice";
-import {ZigbeeHeartbeat, ZigbeeObserver, ZigbeeReport} from "./zigbee";
+import {RawZigbeeMessage, ZigbeeHeartbeat, ZigbeeObserver, ZigbeeReport} from "./zigbee";
+import {RadiatorValve} from "./radiatorValve";
+import {TUYA_CLUSTER} from "./tuya";
+
+// A Tuya device the gateway cannot pair on its own (see radiatorValve.ts), named in xiaomi.yml.
+export type TuyaDeviceConfig = {ieee: string, model?: string, nwk?: string | number};
 import {MiioDevice} from "./device";
 import {CallResult, ShelterDevice} from "shelter-core/module";
 
@@ -11,6 +16,11 @@ export class XiaomiGateway extends ShelterDevice
 
     private devices: Array<ChildDevice> = [];
 
+    private readonly valves: Array<RadiatorValve> = [];
+
+    // The Silabs host's own EUI, which its MQTT topics carry; known from its first message.
+    private gatewayEui: string | null = null;
+
     private alarm: boolean = false;
 
     private updatedAt: number = 0;
@@ -21,15 +31,30 @@ export class XiaomiGateway extends ShelterDevice
         public readonly id: string,
         public readonly model: string,
         private readonly did: string,
+        tuyaDevices: Array<TuyaDeviceConfig> = [],
         private readonly childFactory: ChildDeviceFactory = new ChildDeviceFactory()
     ) {
         super(id, model);
 
         this.miio = new MiioDevice(host, token);
 
+        for (const config of tuyaDevices) {
+            const ieee = normalizeEui(String(config.ieee));
+            const valve = new RadiatorValve(`lumi.${ieee}`, config.model ?? 'moes.hy368', ieee);
+            // YAML reads an unquoted 0xfda8 as a number.
+            if (typeof config.nwk === 'number') {
+                valve.hint(`0x${(config.nwk as number).toString(16).padStart(4, '0')}`);
+            } else if (config.nwk) {
+                valve.hint(String(config.nwk));
+            }
+            this.valves.push(valve);
+        }
+
         this.observer = new ZigbeeObserver(host);
         this.observer.on('report', this.handleReport.bind(this));
         this.observer.on('heartbeat', this.handleHeartbeat.bind(this));
+        this.observer.on('gateway', this.handleGatewayEui.bind(this));
+        this.observer.on('raw', this.handleRawMessage.bind(this));
     }
 
     get properties(): object {
@@ -47,7 +72,44 @@ export class XiaomiGateway extends ShelterDevice
 
     public getChildDevices(): Array<ChildDevice>
     {
-        return this.devices;
+        return [...this.devices, ...this.valves];
+    }
+
+    private handleGatewayEui(eui: string): void
+    {
+        if (this.gatewayEui !== null) {
+            return;
+        }
+
+        this.gatewayEui = eui;
+
+        for (const valve of this.valves) {
+            valve.attach((nwk, payload) => this.observer.sendCommands(eui, [
+                `raw 0x${TUYA_CLUSTER.toString(16).toUpperCase()} {${payload.toString('hex')}}`,
+                `send ${nwk} 1 1`,
+            ]));
+        }
+    }
+
+    private handleRawMessage(message: RawZigbeeMessage, eui: string): void
+    {
+        if (parseInt(message.clusterId, 16) !== TUYA_CLUSTER || !message.eui64 || !message.APSPlayload) {
+            return;
+        }
+
+        const ieee = normalizeEui(message.eui64);
+        const valve = this.valves.find(valve => valve.ieee === ieee);
+
+        if (!valve) {
+            return;
+        }
+
+        this.handleGatewayEui(eui);
+        valve.handleTuyaMessage(
+            message.sourceAddress.toLowerCase(),
+            Buffer.from(message.APSPlayload.replace(/^0x/i, ''), 'hex'),
+            typeof message.rssi === 'number' ? message.rssi : null,
+        );
     }
 
     private async loadDevices()
@@ -164,4 +226,9 @@ export class XiaomiGateway extends ShelterDevice
             }
         }
     }
+}
+
+function normalizeEui(eui: string): string
+{
+    return eui.replace(/^0x/i, '').toLowerCase().padStart(16, '0');
 }
