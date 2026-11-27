@@ -52,8 +52,9 @@ const ATTEMPTS = 3;
 // The valve ignores Tuya's "report everything" query, and it holds its own reports (the room
 // temperature, how far it is open) until something is sent to it: a write, even of a value it
 // already has, makes it send them all at once. So it is nudged now and then by writing its boost
-// time back unchanged. A hand on its buttons is reported at once.
-const NUDGE_EVERY = 15 * 60_000;
+// time back unchanged, every half hour: each nudge wakes the valve and writes its memory, so no
+// more often than the room temperature needs. A hand on its buttons is reported at once.
+const NUDGE_EVERY = 30 * 60_000;
 const DEFAULT_BOOST_TIME = 300;
 
 // Open-window detection as the valve came: a drop of 5° within 10 minutes.
