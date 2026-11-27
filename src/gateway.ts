@@ -105,22 +105,27 @@ export class XiaomiGateway extends ShelterDevice
 
     private handleRawMessage(message: RawZigbeeMessage, eui: string): void
     {
-        if (parseInt(message.clusterId, 16) !== TUYA_CLUSTER || !message.eui64 || !message.APSPlayload) {
+        if (parseInt(message.clusterId, 16) !== TUYA_CLUSTER || !message.APSPlayload) {
             return;
         }
 
-        const ieee = normalizeEui(message.eui64);
-        const valve = this.valves.find(valve => valve.ieee === ieee);
+        const nwk = normalizeNwk(message.sourceAddress);
+        if (nwk === null) {
+            return;
+        }
+
+        // Now and then the Silabs host hands a frame over with the short address only, the EUI all
+        // zeros (XiaomiGateway3 handles the same): then the address the valve was heard from decides.
+        const ieee = message.eui64 ? normalizeEui(message.eui64) : UNKNOWN_EUI;
+        const valve = ieee !== UNKNOWN_EUI
+            ? this.valves.find(valve => valve.ieee === ieee)
+            : this.valves.find(valve => valve.address === nwk);
 
         if (!valve) {
             return;
         }
 
         this.handleGatewayEui(eui);
-        const nwk = normalizeNwk(message.sourceAddress);
-        if (nwk === null) {
-            return;
-        }
 
         valve.handleTuyaMessage(
             nwk,
@@ -244,6 +249,8 @@ export class XiaomiGateway extends ShelterDevice
         }
     }
 }
+
+const UNKNOWN_EUI = '0000000000000000';
 
 function normalizeEui(eui: string): string
 {

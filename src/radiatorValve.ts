@@ -36,9 +36,14 @@ const DP = {
 
 export const PRESETS = ['away', 'schedule', 'manual', 'comfort', 'eco', 'boost', 'complex'] as const;
 const BOOST = PRESETS.indexOf('boost');
+const MANUAL = PRESETS.indexOf('manual');
 export type Preset = typeof PRESETS[number];
 
 const WEEK_FORMATS = ['5+2', '6+1', '7'];
+
+// dp 106. Forced open, the valve stays at 100 % whatever the set point (Zigbee2MQTT shows this
+// as system mode "heat": it no longer regulates); forced closed, it stays shut.
+const FORCE = ['normal', 'open', 'close'];
 
 // A command the valve has not echoed back yet is sent again, as a sleeping device may miss it.
 const RETRY_AFTER = 20_000;
@@ -126,6 +131,7 @@ export class RadiatorValve extends ChildDevice
             targetPreset: pendingPreset !== undefined ? PRESETS[pendingPreset] : (preset !== null ? PRESETS[preset] ?? null : null),
             valve,
             heating: valve === null ? null : valve > 0,
+            force: value(DP.force) !== null ? FORCE[value(DP.force)] ?? `unknown:${value(DP.force)}` : null,
             childLock: value(DP.childLock),
             batteryLow: value(DP.batteryLow),
             windowDetection: window ? window[0] === 1 : null,
@@ -157,6 +163,12 @@ export class RadiatorValve extends ChildDevice
         if (this.nwk === null) {
             this.nwk = nwk;
         }
+    }
+
+    // The short address the valve was last heard from (or the hint), for frames without its EUI.
+    get address(): string | null
+    {
+        return this.nwk;
     }
 
     // The gateway hands over how to reach the valve as soon as it hears from the Silabs host.
@@ -401,6 +413,17 @@ export class RadiatorValve extends ChildDevice
                     return {code: -1, data: {error: `Temperature must be ${min}..${max}`}};
                 }
 
+                // Only manual takes a set point: comfort, eco and the rest hold their own and answer
+                // a write with it (20.5° asked in comfort came back as 20°, 2026-11-26). So the
+                // valve goes to manual first, as it does itself when its buttons change the setting.
+                const preset = this.pending.get(DP.preset)?.datapoint.value ?? this.state.get(DP.preset);
+                if (preset !== MANUAL) {
+                    const switched = this.write({dp: DP.preset, type: TuyaType.Enum, value: MANUAL});
+                    if (switched.code !== 0) {
+                        return switched;
+                    }
+                }
+
                 // The valve steps by half a degree.
                 return this.write({dp: DP.setpoint, type: TuyaType.Value, value: Math.round(value * 2) * 5});
             }
@@ -463,7 +486,8 @@ function sameValue(a: TuyaDatapoint['value'], b: TuyaDatapoint['value']): boolea
     return Buffer.isBuffer(a) && Buffer.isBuffer(b) ? a.equals(b) : a === b;
 }
 
-// Six switch points; the top bits of the hour carry flags, 0x80 marking the period in force now.
+// Six switch points; the top two bits of the hour carry flags. Zigbee2MQTT reads 0x40 as the
+// period in force now; either bit counts here.
 function parseSchedule(data: Buffer): SchedulePoint[]
 {
     const points: SchedulePoint[] = [];
